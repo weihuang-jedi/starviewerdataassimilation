@@ -13,9 +13,20 @@ This is research code. The forecast model that grew out of it is in [aiweathermo
 | Part | Observations | State |
 |---|---|---|
 | `test/` 3D-Var and sounding scripts | **Real** (NNJA-AI) | Run end to end; idealized background, small regional grid |
-| `traditional/` global 3D-Var | **Real** (NNJA-AI radiosondes) | Prototype; has known errors in observation placement, listed below |
+| `traditional/` global 3D-Var | **Real** (NNJA-AI radiosondes) | Prototype; tested on one real case, results below |
 | `bmatrix/` | Not applicable | Standalone tools; the 3D-Var scripts do not read their output yet |
 | `aida/` neural network | **Synthetic** | Prototype; no assimilation skill is claimed |
+
+## Real NNJA-AI data used here
+
+| Observations | NNJA-AI dataset | Script | Use |
+|---|---|---|---|
+| Surface stations | `conv-adpsfc-NC000001` | `test/3dvar_spatial.py` | Assimilated |
+| Radiosondes | `conv-adpupa-NC002001` | `test/da_sounding.py`, `test/3dvar_spatial_vertical.py`, `traditional/` | Assimilated |
+| **AMSU-A satellite radiances** (15 channels) | `amsua-1bamua-NC021023` | `traditional/fetch_nnja_obs.py` | Downloaded and prepared; not assimilated yet |
+| **ATMS satellite radiances** | `atms-atms-NC021203` | `test/check-atms.py` | Downloaded only; the script does not extract the radiances yet |
+
+Assimilating the real satellite radiances is the next goal. The satellite operators in `aida/` have only been used with synthetic radiances so far.
 
 ## Quick start: 3D-Var on real observations
 
@@ -54,22 +65,36 @@ J(v) = 1/2 v^T v + 1/2 (d - H L v)^T R^-1 (d - H L v),    d = y - H(x_b)
 | Variables | T | T | p, T, u, v, q |
 | Background | Idealized | Standard atmosphere | GFS 6 h forecast |
 | Observations | Surface stations | Radiosondes | Radiosondes |
-| B matrix | Gaussian with Gaspari-Cohn localization | Horizontal and vertical parts combined by Kronecker product | Fixed variances with Gaussian smoothing |
-| Quality control | Valid-value filter | Innovation check (5 sigma) | Valid-value and domain filter |
+| B matrix | Gaussian with Gaspari-Cohn localization | Horizontal and vertical parts combined by Kronecker product | Fixed variances with Gaussian correlations |
+| Quality control | Valid-value filter | Innovation check (5 sigma) | Reported quality marks and domain filter |
 | Minimizer | L-BFGS-B | L-BFGS-B | L-BFGS-B |
 
 To run the global case, make a GFS background with `data/utils/interpolate_to_heights.py`, then:
 
 ```bash
 cd traditional
-python fetch_nnja_obs.py --datetime 2023-07-01T12:00:00
+python fetch_nnja_obs.py --datetime 2023-07-01T12:00:00 --skip_amsua
 python run_gfs_3dvar_pipeline.py \
   --bg ../data/regular_grid/gfs.20230701.t06z.1p00.f006.nc \
   --conv conv_adpupa_NC002001.nc \
   --output gfs.20230701.t12z.1p00.anal.nc
 ```
 
-`fetch_nnja_obs.py` also downloads AMSU-A radiances, but the 3D-Var does not assimilate them yet: the `--amsua` option is accepted and ignored.
+Observations within 3 hours of the analysis time are used (`--half_window` changes this). Each one is placed at its reported geopotential height and interpolated from the eight surrounding grid points. Without `--skip_amsua`, the first script also downloads AMSU-A radiances, but the 3D-Var does not assimilate them yet.
+
+**Check on one real case** (2023-07-01 12 UTC, 1-degree GFS background). A random 20% of the radiosonde stations were held back, and the analysis was compared with them. This is a single case, not a measure of general skill.
+
+| RMS difference from held-back stations | Background | Analysis |
+|---|---|---|
+| Temperature (K) | 1.66 | 1.47 |
+| Pressure (Pa) | 107 | 82 |
+| Zonal wind (m/s) | 2.91 | 2.83 |
+| Meridional wind (m/s) | 2.84 | 2.86 |
+| Specific humidity (g/kg) | 0.81 | 0.77 |
+
+The analysis is further from the GFS analysis than the background is, which is expected of a system with one observation type and an untuned B matrix.
+
+Run the tests with `pytest traditional`.
 
 ## Background error covariance
 
@@ -124,11 +149,10 @@ sbatch runaida.slurm         # add --obs_dir in the script to pass observations
 
 ## Known issues
 
-In `traditional/`, which place observations in the wrong grid cells, so its analyses should not be used yet:
+In `traditional/`:
 
-- NNJA-AI labels pressure levels in Pa (`TMDB_PRLC85000` is 850 hPa), but `fetch_nnja_obs.py` reads them as hPa. Every radiosonde level ends up at the lowest model level.
-- The grid lookup needs ascending coordinates, but GFS latitudes run north to south and the longitudes are wrapped to -180 to 180 without sorting.
-- All reports from the day are used, not only those near the analysis time.
+- There is no check against the background, so a few observations with very large departures (up to 36 times their assumed error) are still assimilated.
+- Background and observation errors are fixed values that have not been tuned, and each variable is analyzed separately, with no wind-pressure balance.
 
 In `test/3dvar_spatial_vertical.py`:
 
@@ -137,10 +161,10 @@ In `test/3dvar_spatial_vertical.py`:
 
 ## Next steps
 
-1. Fix the observation placement in `traditional/` and add a time window.
+1. Add a background check and balance constraints to `traditional/`, and test more cases.
 2. Feed AIDA the real NNJA-AI observations.
 3. Train AIDA on a 6 h forecast as background and the analysis as target.
-4. Use the estimated B matrix in the 3D-Var, and assimilate AMSU-A.
+4. Assimilate the real AMSU-A radiances, then ATMS, and use the estimated B matrix in the 3D-Var.
 5. Verify against independent observations, with 3D-Var as the baseline.
 
 ## Repository layout
