@@ -9,8 +9,10 @@ and spatial B-matrix background error covariance smoothing.
 import argparse
 import numpy as np
 import scipy.optimize as opt
+import scipy.sparse as sp
 from scipy.ndimage import gaussian_filter
 import xarray as xr
+from amsua import ingest_amsua
 
 STATE_VARS = ["p", "t", "u", "v", "q"]
 
@@ -33,7 +35,7 @@ def td_to_q(td_k, p_pa):
 
 
 def load_background(bg_path):
-    print(f"\n[1/5] Ingesting background state x_b: '{bg_path}'")
+    print(f"\n[1/4] Ingesting background state x_b: '{bg_path}'")
     ds = xr.open_dataset(bg_path)
 
     lat_key = next(k for k in ["latitude", "lat", "LAT"] if k in ds.coords or k in ds.data_vars)
@@ -43,9 +45,6 @@ def load_background(bg_path):
     lats = ds[lat_key].values.astype(np.float64)
     lons = ds[lon_key].values.astype(np.float64)
     heights = ds[height_key].values.astype(np.float64)
-
-    if np.max(lons) > 180:
-        lons = np.where(lons > 180, lons - 360, lons)
 
     grid_shape = (len(heights), len(lats), len(lons))
     xb_dict = {}
@@ -70,165 +69,214 @@ def load_background(bg_path):
     return xb_dict, lats, lons, heights
 
 
-def ingest_conventional_obs(conv_path, lats_grid, lons_grid, heights_grid):
-    print(f"[2/5] Ingesting conventional observations: '{conv_path}'")
-    try:
-        ds_conv = xr.open_dataset(conv_path)
-        obs_vars = ds_conv["variable"].values
-        obs_vals = ds_conv["observation_value"].values.astype(np.float32)
-        obs_errs = ds_conv["observation_error"].values.astype(np.float32)
-        obs_lats = ds_conv["latitude"].values.astype(np.float32)
-        obs_lons = ds_conv["longitude"].values.astype(np.float32)
-        obs_lvls_hpa = ds_conv["level"].values.astype(np.float32)
+def locate(x, axis):
+    """
+    Finds the two grid points around each x and the weight of the second one.
 
-        obs_lons = np.where(obs_lons > 180, obs_lons - 360, obs_lons)
-        obs_z = 7000.0 * np.log(1013.25 / np.maximum(obs_lvls_hpa, 0.1))
+    The axis may be ascending or descending (GFS latitudes run north to south).
+    Returns (index_0, index_1, weight_1, inside).
+    """
+    order = np.argsort(axis)
+    ordered = axis[order]
+    lo = np.clip(np.searchsorted(ordered, x, side="right") - 1, 0, len(axis) - 2)
+    weight = (x - ordered[lo]) / (ordered[lo + 1] - ordered[lo])
+    return order[lo], order[lo + 1], weight, (x >= ordered[0]) & (x <= ordered[-1])
 
-        processed_vars, processed_vals, processed_errs = [], [], []
-        for v, val, err, p_hpa in zip(obs_vars, obs_vals, obs_errs, obs_lvls_hpa):
-            if v == "td":
-                q_val = td_to_q(val, p_hpa * 100.0)
-                processed_vars.append("q")
-                processed_vals.append(q_val)
-                processed_errs.append(0.001)
-            else:
-                processed_vars.append(v)
-                processed_vals.append(val)
-                processed_errs.append(err)
 
-        processed_vars = np.array(processed_vars)
-        processed_vals = np.array(processed_vals, dtype=np.float32)
-        processed_errs = np.array(processed_errs, dtype=np.float32)
+def is_global(lons_grid):
+    """True if the longitudes go all the way round, so the last point neighbors the first."""
+    ordered = np.sort(lons_grid % 360.0)
+    return ordered[0] + 360.0 - ordered[-1] < 1.5 * np.median(np.diff(ordered))
 
-        # Nearest grid index mapping for forward operator H and adjoint operator H^T
-        k_idx = np.clip(np.searchsorted(heights_grid, obs_z), 0, len(heights_grid) - 1)
-        i_idx = np.clip(np.searchsorted(lats_grid, obs_lats), 0, len(lats_grid) - 1)
-        j_idx = np.clip(np.searchsorted(lons_grid, obs_lons), 0, len(lons_grid) - 1)
 
-        valid_mask = (
-            np.isin(processed_vars, STATE_VARS) &
-            ~np.isnan(processed_vals) &
-            (processed_errs > 0) &
-            (obs_lats >= np.min(lats_grid)) & (obs_lats <= np.max(lats_grid)) &
-            (obs_lons >= np.min(lons_grid)) & (obs_lons <= np.max(lons_grid))
+def locate_longitude(x, lons_grid):
+    """Like locate(), for longitudes in any convention. Global grids wrap around."""
+    if not is_global(lons_grid):
+        start = np.min(lons_grid)
+        return locate((x - start) % 360.0 + start, lons_grid)
+    axis = lons_grid % 360.0
+    first = np.argmin(axis)
+    x = (x - axis[first]) % 360.0 + axis[first]
+    i0, i1, weight, inside = locate(x, np.append(axis, axis[first] + 360.0))
+    n = len(axis)
+    return np.where(i0 == n, first, i0), np.where(i1 == n, first, i1), weight, inside
+
+
+def interpolation_matrix(obs_lat, obs_lon, obs_z, lats_grid, lons_grid, heights_grid):
+    """Sparse trilinear interpolation from the (height, lat, lon) grid to observations, and an inside-grid mask."""
+    k = locate(obs_z, heights_grid)
+    i = locate(obs_lat, lats_grid)
+    j = locate_longitude(obs_lon, lons_grid)
+    shape_3d = (len(heights_grid), len(lats_grid), len(lons_grid))
+
+    rows, cols, weights = [], [], []
+    for a in (0, 1):
+        for b in (0, 1):
+            for c in (0, 1):
+                rows.append(np.arange(len(obs_z)))
+                cols.append(np.ravel_multi_index((k[a], i[b], j[c]), shape_3d))
+                weights.append(np.prod([ax[2] if side else 1.0 - ax[2] for ax, side in ((k, a), (i, b), (j, c))], axis=0))
+
+    matrix = sp.csr_matrix(
+        (np.concatenate(weights), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(len(obs_z), int(np.prod(shape_3d))),
+    )
+    return matrix, k[3] & i[3] & j[3]
+
+
+def horizontal_matrix(obs_lat, obs_lon, lats_grid, lons_grid):
+    """Sparse bilinear interpolation from the (lat, lon) grid to observations, and an inside-grid mask."""
+    matrix, inside = interpolation_matrix(
+        obs_lat, obs_lon, np.zeros(len(obs_lat)), lats_grid, lons_grid, np.array([0.0, 1.0])
+    )
+    matrix = matrix[:, : len(lats_grid) * len(lons_grid)]
+    matrix.eliminate_zeros()
+    return matrix, inside
+
+
+def merge_obs(first, second):
+    """Joins two sets of observations of the same variable."""
+    return {
+        "H": sp.vstack([first["H"], second["H"]], format="csr"),
+        "d": np.concatenate([first["d"], second["d"]]),
+        "error": np.concatenate([first["error"], second["error"]]),
+    }
+
+
+def ingest_conventional_obs(conv_path, xb_dict, lats_grid, lons_grid, heights_grid):
+    """
+    Reads observations and builds, for each variable, the innovation y - H(x_b) and linear operator H.
+
+    Pressure is interpolated in log(p), because it falls off exponentially between height levels.
+    """
+    print(f"[2/4] Ingesting conventional observations: '{conv_path}'")
+    with xr.open_dataset(conv_path) as ds_conv:
+        if "height" not in ds_conv:
+            raise ValueError(f"'{conv_path}' has no 'height' variable. Recreate it with fetch_nnja_obs.py.")
+        df = ds_conv[
+            ["variable", "observation_value", "observation_error", "latitude", "longitude", "level", "height"]
+        ].to_dataframe()
+
+    # Dewpoint -> specific humidity
+    is_td = df["variable"] == "td"
+    df.loc[is_td, "observation_value"] = td_to_q(
+        df.loc[is_td, "observation_value"], df.loc[is_td, "level"] * 100.0
+    ).astype(np.float32)
+    df.loc[is_td, "observation_error"] = 0.001
+    df.loc[is_td, "variable"] = "q"
+
+    conv_obs = {}
+    for var in STATE_VARS:
+        obs = df[(df["variable"] == var) & np.isfinite(df["observation_value"]) & (df["observation_error"] > 0)]
+        H, inside = interpolation_matrix(
+            *(obs[c].to_numpy(dtype=np.float64) for c in ("latitude", "longitude", "height")),
+            lats_grid, lons_grid, heights_grid,
         )
+        H, obs = H[inside], obs[inside]
+        if obs.empty:
+            continue
 
-        filtered_obs = {
-            "variable": processed_vars[valid_mask],
-            "value": processed_vals[valid_mask],
-            "error": processed_errs[valid_mask],
-            "k": k_idx[valid_mask],
-            "i": i_idx[valid_mask],
-            "j": j_idx[valid_mask],
-        }
+        xb = xb_dict[var].ravel().astype(np.float64)
+        if var == "p":
+            hx = np.exp(H @ np.log(xb))
+            H = sp.diags(hx) @ H @ sp.diags(1.0 / xb)
+        else:
+            hx = H @ xb
 
-        print(f"  -> Retained {len(filtered_obs['value'])} valid conventional observations.")
-        return filtered_obs
+        innovation = obs["observation_value"].to_numpy(dtype=np.float64) - hx
+        conv_obs[var] = {"H": H.tocsr(), "d": innovation, "error": obs["observation_error"].to_numpy(dtype=np.float64)}
+        rms = np.sqrt(np.mean(innovation**2))
+        print(f"  -> {var}: {len(obs):6d} obs | y - H(x_b): mean {innovation.mean():10.4g}, rms {rms:10.4g}")
 
-    except Exception as e:
-        print(f"  -> Failed to load conventional obs ({e}). Skipping.")
-        return None
-
-
-def apply_spatial_b(grid_3d):
-    """Applies Gaussian spatial smoothing to model B-matrix covariances."""
-    return gaussian_filter(grid_3d, sigma=(1.0, 2.0, 2.0))
+    if not conv_obs:
+        raise ValueError(f"No observations in '{conv_path}' fall inside the background grid.")
+    return conv_obs
 
 
-def run_3dvar(xb_dict, conv_obs, lats_grid, lons_grid, heights_grid, maxiter=30):
-    print(f"\n==================================================================")
-    print(f"      GFS / ANEMOI 5-VARIABLE 3D-VAR DA PIPELINE WITH AMSU-A")
-    print(f"==================================================================")
-    print(f"[5/5] Minimizing Cost Function via L-BFGS-B (Max Iterations: {maxiter})...")
+# Smoothing lengths of B^{1/2} in grid points (height, latitude, longitude)
+B_SMOOTHING = (1.0, 2.0, 2.0)
 
-    shape_3d = xb_dict[STATE_VARS[0]].shape
-    n_grid = np.prod(shape_3d)
 
-    iterations_run = [0]
+def spatial_b_norm():
+    """Scale that gives B unit diagonal away from the edges, so SIGMA_B is the actual background error."""
+    impulse = np.zeros([2 * int(4 * s + 0.5) + 1 for s in B_SMOOTHING])
+    impulse[tuple(n // 2 for n in impulse.shape)] = 1.0
+    return 1.0 / np.sqrt(np.sum(gaussian_filter(impulse, sigma=B_SMOOTHING, mode="constant") ** 2))
 
-    # Pre-calculate mapping vectors for fast H and H^T
-    if conv_obs is not None and len(conv_obs["value"]) > 0:
-        y_obs = conv_obs["value"]
-        r_err = conv_obs["error"]
-        obs_vars = conv_obs["variable"]
-        obs_k = conv_obs["k"]
-        obs_i = conv_obs["i"]
-        obs_j = conv_obs["j"]
-    else:
-        y_obs = np.array([])
+
+def apply_spatial_b(grid_3d, lon_mode="wrap"):
+    """Applies Gaussian spatial smoothing to model B-matrix covariances. The operator is self-adjoint."""
+    return gaussian_filter(grid_3d, sigma=B_SMOOTHING, mode=("reflect", "reflect", lon_mode)) * spatial_b_norm()
+
+
+def make_cost_function(conv_obs, shape_3d, lon_mode="wrap"):
+    """Returns J(v) and its gradient for the control variable v, where delta_x = B^{1/2} v."""
+    n_grid = int(np.prod(shape_3d))
 
     def cost_and_grad(v_vec):
-        """Cost J(v) using normalized control variable transform v = B^{-1/2} (x - x_b)."""
-        iterations_run[0] += 1
-
-        # Background Cost J_b = 0.5 * ||v||^2
         J_b = 0.5 * np.sum(v_vec**2)
-        grad_v_b = v_vec.copy()
-
-        # Reconstruct physical state increments delta_x = B^{1/2} v
-        dx_dict = {}
-        for idx, var in enumerate(STATE_VARS):
-            v_var = v_vec[idx * n_grid : (idx + 1) * n_grid].reshape(shape_3d)
-            # Apply B^{1/2}: Scale by sigma_b and spatial correlation operator
-            dx_dict[var] = apply_spatial_b(v_var * SIGMA_B[var])
-
         J_o = 0.0
-        grad_v_o = np.zeros_like(v_vec)
+        grad = v_vec.copy()
 
-        if len(y_obs) > 0:
-            # 1. Forward Operator H(x_b + delta_x)
-            H_x = np.zeros(len(y_obs), dtype=np.float32)
-            for m in range(len(y_obs)):
-                var = obs_vars[m]
-                k, i, j = obs_k[m], obs_i[m], obs_j[m]
-                H_x[m] = xb_dict[var][k, i, j] + dx_dict[var][k, i, j]
+        for idx, var in enumerate(STATE_VARS):
+            if var not in conv_obs:
+                continue
+            obs = conv_obs[var]
+            part = slice(idx * n_grid, (idx + 1) * n_grid)
 
-            # 2. Residual innovation: (y - H(x))
-            residual = y_obs - H_x
-            J_o = 0.5 * np.sum((residual / r_err)**2)
+            # Increment, then residual d - H delta_x
+            dx = apply_spatial_b(v_vec[part].reshape(shape_3d) * SIGMA_B[var], lon_mode)
+            residual = obs["d"] - obs["H"] @ dx.ravel()
+            J_o += 0.5 * np.sum((residual / obs["error"]) ** 2)
 
-            # 3. Exact Adjoint H^T R^{-1} (y - H(x))
-            grad_x_o_dict = {v: np.zeros(shape_3d, dtype=np.float32) for v in STATE_VARS}
-            weights = residual / (r_err**2)
+            # Adjoint: (B^{1/2})^T H^T R^{-1} residual
+            grad_x = -(obs["H"].T @ (residual / obs["error"] ** 2))
+            grad[part] += (apply_spatial_b(grad_x.reshape(shape_3d), lon_mode) * SIGMA_B[var]).ravel()
 
-            for m in range(len(y_obs)):
-                var = obs_vars[m]
-                k, i, j = obs_k[m], obs_i[m], obs_j[m]
-                grad_x_o_dict[var][k, i, j] -= weights[m]
+        return J_b, J_o, grad
 
-            # 4. Map adjoint gradient back to control space: (B^{1/2})^T grad_x
-            for idx, var in enumerate(STATE_VARS):
-                adj_var = apply_spatial_b(grad_x_o_dict[var]) * SIGMA_B[var]
-                grad_v_o[idx * n_grid : (idx + 1) * n_grid] = adj_var.ravel()
+    return cost_and_grad
 
-        J_total = J_b + J_o
-        grad_total = grad_v_b + grad_v_o
 
-        if iterations_run[0] % 5 == 0 or iterations_run[0] == 1:
-            print(f"  Iter {iterations_run[0]:02d} | Cost J: {J_total:.4f} (J_b: {J_b:.4f}, J_o: {J_o:.4f})")
+def run_3dvar(xb_dict, conv_obs, lons_grid, maxiter=30):
+    print("\n==================================================================")
+    print("      GFS / ANEMOI 5-VARIABLE 3D-VAR DA PIPELINE")
+    print("==================================================================")
+    print(f"[3/4] Minimizing Cost Function via L-BFGS-B (Max Iterations: {maxiter})...")
 
-        return J_total, grad_total
+    shape_3d = xb_dict[STATE_VARS[0]].shape
+    n_grid = int(np.prod(shape_3d))
+    lon_mode = "wrap" if is_global(lons_grid) else "reflect"
+    cost = make_cost_function(conv_obs, shape_3d, lon_mode)
 
-    v0 = np.zeros(n_grid * len(STATE_VARS), dtype=np.float64)
+    evaluations = [0]
+
+    def objective(v_vec):
+        J_b, J_o, grad = cost(v_vec)
+        evaluations[0] += 1
+        if evaluations[0] % 5 == 0 or evaluations[0] == 1:
+            print(f"  Eval {evaluations[0]:02d} | Cost J: {J_b + J_o:.4f} (J_b: {J_b:.4f}, J_o: {J_o:.4f})")
+        return J_b + J_o, grad
+
     res = opt.minimize(
-        cost_and_grad,
-        v0,
+        objective,
+        np.zeros(n_grid * len(STATE_VARS), dtype=np.float64),
         method="L-BFGS-B",
         jac=True,
         options={"maxiter": maxiter, "ftol": 1e-6, "gtol": 1e-5},
     )
 
-    print(f"  -> Optimization complete. Final Cost J: {res.fun:.4f}")
+    print(f"  -> Stopped after {res.nit} iterations: {res.message}. Final Cost J: {res.fun:.4f}")
 
     # Convert optimal v back to physical analysis xa = xb + B^{1/2} v
     v_opt = res.x
     xa_dict = {}
     for idx, var in enumerate(STATE_VARS):
         v_var = v_opt[idx * n_grid : (idx + 1) * n_grid].reshape(shape_3d)
-        dx_opt = apply_spatial_b(v_var * SIGMA_B[var])
+        dx_opt = apply_spatial_b(v_var * SIGMA_B[var], lon_mode).astype(np.float32)
         xa_dict[var] = xb_dict[var] + dx_opt
 
-    return xa_dict, iterations_run[0]
+    return xa_dict, res.nit
 
 
 def main():
@@ -240,16 +288,21 @@ def main():
     parser.add_argument("--maxiter", type=int, default=30, help="Max iterations")
 
     args = parser.parse_args()
+    if not (args.conv or args.amsua):
+        parser.error("give --conv, --amsua or both")
 
     xb_dict, lats, lons, heights = load_background(args.bg)
 
-    conv_obs = None
+    obs = {}
     if args.conv:
-        conv_obs = ingest_conventional_obs(args.conv, lats, lons, heights)
+        obs = ingest_conventional_obs(args.conv, xb_dict, lats, lons, heights)
+    if args.amsua:
+        amsua = ingest_amsua(args.amsua, xb_dict, horizontal_matrix, lats, lons)
+        obs["t"] = merge_obs(obs["t"], amsua) if "t" in obs else amsua
 
-    xa_dict, n_iters = run_3dvar(xb_dict, conv_obs, lats, lons, heights, maxiter=args.maxiter)
+    xa_dict, n_iters = run_3dvar(xb_dict, obs, lons, maxiter=args.maxiter)
 
-    print(f"\nExporting analysis output to: '{args.output}'")
+    print(f"\n[4/4] Exporting analysis output to: '{args.output}'")
 
     data_vars = {}
     for var in STATE_VARS:
@@ -282,10 +335,9 @@ def main():
             "longitude": ("longitude", lons),
         },
         attrs={
-            "title": "5-Variable GFS 3D-Var Analysis with Geostrophic & Hydrostatic Constraints",
+            "title": "5-Variable GFS 3D-Var Analysis",
             "institution": "Anemoi DA Environment",
             "variables_assimilated": "p, t, u, v, q",
-            "weak_constraints": "Geostrophic (gamma=0.15), Hydrostatic (gamma=0.1)",
             "iterations": str(n_iters),
         },
     )
